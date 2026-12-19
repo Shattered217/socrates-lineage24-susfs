@@ -1,0 +1,169 @@
+name: Build LineageOS 24.0 socrates 5.15.223 + SukiSU-Nova + SUSFS
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_commit:
+        description: 'LineageOS android_kernel_xiaomi_sm8550 commit SHA'
+        required: true
+        default: '4c4b5e60e7e95e8fedb4cb44969ee2d20a66bdff'
+      localversion:
+        description: 'Exact LOCALVERSION matching vendor_dlkm vermagic'
+        required: true
+        default: '-g4c4b5e60e7e9'
+      susfs_ref:
+        description: 'simonpunk/susfs4ksu commit/branch'
+        required: true
+        default: '8b02ad42'
+      sukisu_branch:
+        description: 'SukiSU-Nova branch'
+        required: true
+        default: 'builtin-new'
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/build.yml'
+      - 'device.config'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      KERNEL_COMMIT: ${{ github.event.inputs.kernel_commit || '4c4b5e60e7e95e8fedb4cb44969ee2d20a66bdff' }}
+      LOCALVERSION: ${{ github.event.inputs.localversion || '-g4c4b5e60e7e9' }}
+      SUSFS_REF: ${{ github.event.inputs.susfs_ref || '8b02ad42' }}
+      SUKISU_BRANCH: ${{ github.event.inputs.sukisu_branch || 'builtin-new' }}
+      CLANG_VER: clang-r547379
+    steps:
+      - name: Maximize disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout workflow repo
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex cpio pahole python3 libssl-dev libelf-dev \
+            zstd lz4 rsync git curl tar xz-utils ca-certificates
+
+      - name: Download AOSP Clang toolchain (${{ env.CLANG_VER }})
+        run: |
+          mkdir -p clang
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/${CLANG_VER}.tar.gz" \
+            | tar -xz -C clang
+          ./clang/bin/clang --version
+
+      - name: Clone LineageOS sm8550 kernel at exact commit
+        run: |
+          mkdir -p kernel
+          cd kernel
+          git init
+          git remote add origin https://github.com/LineageOS/android_kernel_xiaomi_sm8550.git
+          git fetch --depth=1 origin "${KERNEL_COMMIT}"
+          git checkout FETCH_HEAD
+          git log -1 --oneline
+
+      - name: Integrate SukiSU-Nova (${{ env.SUKISU_BRANCH }})
+        run: |
+          cd kernel
+          git clone --branch "${SUKISU_BRANCH}" https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
+          cd KernelSU
+          echo "SukiSU-Nova commit: $(git rev-parse --short HEAD) (count=$(git rev-list --count HEAD))"
+          cd ../drivers
+          ln -sf ../KernelSU/kernel kernelsu
+          grep -q "kernelsu" Makefile || printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> Makefile
+          grep -q 'source "drivers/kernelsu/Kconfig"' Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' Kconfig
+
+      - name: Apply SUSFS patches (${{ env.SUSFS_REF }})
+        run: |
+          git clone --branch gki-android13-5.15 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+          cd susfs4ksu
+          git checkout "${SUSFS_REF}"
+          git log -1 --oneline
+          cd ../kernel
+          cp -r ../susfs4ksu/kernel_patches/fs/* fs/
+          cp -r ../susfs4ksu/kernel_patches/include/linux/* include/linux/
+          patch -p1 < ../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android13-5.15.patch
+          grep -E '^#define SUSFS_VERSION' include/linux/susfs.h
+
+      - name: Prepare kernel .config from device /proc/config.gz
+        run: |
+          mkdir -p kernel/out
+          cp repo/device.config kernel/out/.config
+          cd kernel
+          # Prevent scripts/setlocalversion from appending '+' to UTS_RELEASE
+          touch .scmversion
+          ./scripts/config --file out/.config \
+            --set-str CONFIG_LOCALVERSION "${LOCALVERSION}" \
+            --disable CONFIG_LOCALVERSION_AUTO \
+            --enable CONFIG_KSU \
+            --enable CONFIG_KSU_SUSFS \
+            --enable CONFIG_KSU_SUSFS_INLINE_HOOK \
+            --enable CONFIG_KSU_SUSFS_SUS_PATH \
+            --enable CONFIG_KSU_SUSFS_SUS_MOUNT \
+            --enable CONFIG_KSU_SUSFS_SUS_KSTAT \
+            --enable CONFIG_KSU_SUSFS_SPOOF_UNAME \
+            --enable CONFIG_KSU_SUSFS_ENABLE_LOG \
+            --enable CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            --enable CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            --enable CONFIG_KSU_SUSFS_OPEN_REDIRECT \
+            --enable CONFIG_KSU_SUSFS_SUS_MAP \
+            --enable CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER \
+            --enable CONFIG_KSU_FEATURE_ADBROOT \
+            --disable CONFIG_KSU_HACK_ARM64_BRANCH_LINK \
+            --disable CONFIG_KSU_TAMPER_SYSCALL_TABLE \
+            --disable CONFIG_LTO_CLANG_FULL \
+            --enable CONFIG_LTO_CLANG_THIN
+
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          grep -E 'CONFIG_LOCALVERSION|CONFIG_KSU|CONFIG_LTO|CONFIG_CFI|CONFIG_MODVERSIONS' out/.config
+
+      - name: Compile Kernel Image
+        run: |
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          cd kernel
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 headers
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 -j$(nproc) Image 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          ls -lh out/arch/arm64/boot/Image
+
+      - name: Verify kernel release string & SUSFS symbols
+        run: |
+          cd kernel
+          REL="$(cat out/include/config/kernel.release)"
+          echo "=== kernel.release: $REL ==="
+          EXPECTED="5.15.223${LOCALVERSION}"
+          if [ "$REL" != "$EXPECTED" ]; then
+            echo "ERROR: Expected kernel.release '$EXPECTED', got '$REL'"
+            exit 1
+          fi
+          echo "=== vermagic ==="
+          strings out/arch/arm64/boot/Image | grep -E '^Linux version 5\.15\.223' | head -n 3
+          echo "=== susfs presence ==="
+          strings out/arch/arm64/boot/Image | grep -E 'susfs|KernelSU' | head -n 15
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/dist/Image"
+          cp out/include/config/kernel.release "$GITHUB_WORKSPACE/dist/kernel.release"
+          cp out/.config "$GITHUB_WORKSPACE/dist/final.config"
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: socrates-lineage24-5.15.223-sukisu-susfs
+          path: dist/
+          retention-days: 14
+
+      - name: Upload Build Log on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-failed
+          path: build.log
+          retention-days: 3
