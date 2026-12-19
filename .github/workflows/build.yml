@@ -33,11 +33,16 @@ jobs:
       K_LOCALVERSION: ${{ github.event.inputs.localversion || '-g4c4b5e60e7e9' }}
       SUSFS_REF: ${{ github.event.inputs.susfs_ref || '8b02ad42' }}
       SUKISU_BRANCH: ${{ github.event.inputs.sukisu_branch || 'builtin-new' }}
-      CLANG_VER: clang-r547379
+      CLANG_VER: clang-r596125
     steps:
-      - name: Maximize disk space
+      - name: Maximize disk space & add swap for Full LTO
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 10G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
           df -h
 
       - name: Checkout workflow repo
@@ -55,7 +60,7 @@ jobs:
       - name: Download AOSP Clang toolchain (${{ env.CLANG_VER }})
         run: |
           mkdir -p clang
-          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/${CLANG_VER}.tar.gz" \
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main-kernel/${CLANG_VER}.tar.gz" \
             | tar -xz -C clang
           ./clang/bin/clang --version
 
@@ -118,8 +123,9 @@ jobs:
             --enable CONFIG_KSU_FEATURE_ADBROOT \
             --disable CONFIG_KSU_HACK_ARM64_BRANCH_LINK \
             --disable CONFIG_KSU_TAMPER_SYSCALL_TABLE \
-            --disable CONFIG_LTO_CLANG_FULL \
-            --enable CONFIG_LTO_CLANG_THIN
+            --enable CONFIG_LTO_CLANG_FULL \
+            --disable CONFIG_LTO_CLANG_THIN \
+            --enable CONFIG_CFI_PERMISSIVE
 
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION="" olddefconfig
